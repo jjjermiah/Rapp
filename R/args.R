@@ -4,6 +4,7 @@ process_args <- function(args, app) {
   app_args <- app$args
   app_commands <- app$commands
   command_path <- character()
+  app$cli_set_opts <- character()
 
   if (!inherits(args, "connection")) {
     args <- textConnection(args)
@@ -196,44 +197,7 @@ process_args <- function(args, app) {
       }
     }
 
-    mode <- switch(
-      spec$val_type,
-      "string" = "character",
-      "bool" = "logical",
-      "float" = "double",
-      "integer" = "integer",
-      "any"
-    )
-
-    # TODO: do we care about enforcing or formalizing flag val length?
-    # right now, a val like [1,2,3] gets parsed and is injected as a
-    # length 3 integer vector.
-    # Decide if this needs a guardrail or paving and signage.
-    if (identical(spec$val_type, "bool")) {
-      val <- normalize_bool_cli_value(val)
-    }
-    if (mode != "character") {
-      received_val <- val
-      val <- if (mode == "any") {
-        tryCatch(parse_yaml(val), error = function(e) received_val)
-      } else {
-        parse_yaml(val, simplify = TRUE)
-      }
-      if (mode == "double" && identical(typeof(val), "integer")) {
-        val <- as.vector(val, mode)
-      }
-      if (mode != "any" && !identical(typeof(val), mode)) {
-        stop(
-          sprintf(
-            "Invalid value for --%s: expected %s, received %s.",
-            to_kebab_case(name),
-            spec$val_type,
-            encodeString(received_val, quote = '"')
-          ),
-          call. = FALSE
-        )
-      }
-    }
+    val <- coerce_opt_value(val, spec, name, source = "cli")
 
     # val can be NULL
     if (identical(spec$action, "append")) {
@@ -243,10 +207,50 @@ process_args <- function(args, app) {
       }
       expr[[length(expr) + 1L]] <- val
       app$exprs[[spec$.val_pos_in_exprs]] <- expr
+      if (!name %in% app$cli_set_opts) {
+        app$cli_set_opts <- c(app$cli_set_opts, name)
+      }
       next
     }
 
     app$exprs[[spec$.val_pos_in_exprs]] <- val
+    if (!name %in% app$cli_set_opts) {
+      app$cli_set_opts <- c(app$cli_set_opts, name)
+    }
+  }
+
+  # Apply env var fallback for options/switches not set via CLI.
+  # Positional args are excluded.
+  # Precedence: CLI > env var > default.
+  if (length(app_opts)) {
+    for (nm in names(app_opts)) {
+      if (nm %in% app$cli_set_opts) next
+      spec <- app_opts[[nm]]
+      if (!is.null(spec$env_var) && length(spec$env_var) != 1L) {
+        stop(
+          sprintf(
+            "Invalid `env_var` annotation for --%s: must be a single string, not a vector.",
+            to_kebab_case(nm)
+          ),
+          call. = FALSE
+        )
+      }
+      env_name <- spec$env_var %||% paste0("RAPP_", toupper(nm))
+      env_val <- Sys.getenv(env_name, NA_character_)
+      if (is.na(env_val)) next
+
+      val <- coerce_opt_value(env_val, spec, nm, source = "env", env_name = env_name)
+
+      if (identical(spec$action, "append")) {
+        expr <- app$exprs[[spec$.val_pos_in_exprs]]
+        # Env var append only fires when CLI did not set this option, so
+        # expr is still the original default — always a c() or list() call.
+        expr[[length(expr) + 1L]] <- val
+        app$exprs[[spec$.val_pos_in_exprs]] <- expr
+      } else {
+        app$exprs[[spec$.val_pos_in_exprs]] <- val
+      }
+    }
   }
 
   command_names <- setdiff(names(app_commands), ".val_pos_in_exprs")
@@ -371,3 +375,64 @@ is_bool_cli_value <- function(val) {
 
 to_snake_case <- function(x) gsub("-", "_", x, fixed = TRUE)
 to_kebab_case <- function(x) gsub("_", "-", x, fixed = TRUE)
+
+# Coerce a raw string value to the R type expected by spec.
+# Used by both the CLI option loop and the env var fallback loop.
+# `name`     - snake_case option name, used in error messages.
+# `source`   - "cli" or "env"; controls error message phrasing.
+# `env_name` - env var name (e.g. "RAPP_RATE"); required when source="env".
+coerce_opt_value <- function(val, spec, name,
+                             source = "cli", env_name = NULL) {
+  if (identical(source, "env") && is.null(env_name)) {
+    stop(
+      "Internal error: coerce_opt_value() called with source='env' but env_name is NULL.",
+      call. = FALSE
+    )
+  }
+
+  mode <- switch(
+    spec$val_type,
+    "string" = "character",
+    "bool" = "logical",
+    "float" = "double",
+    "integer" = "integer",
+    "any"
+  )
+
+  # TODO: do we care about enforcing or formalizing flag val length?
+  # right now, a val like [1,2,3] gets parsed and is injected as a
+  # length 3 integer vector.
+  # Decide if this needs a guardrail or paving and signage.
+  if (identical(spec$val_type, "bool")) {
+    val <- normalize_bool_cli_value(val)
+  }
+  if (mode != "character") {
+    received_val <- val
+    val <- if (mode == "any") {
+      tryCatch(parse_yaml(val), error = function(e) received_val)
+    } else {
+      parse_yaml(val, simplify = TRUE)
+    }
+    if (mode == "double" && identical(typeof(val), "integer")) {
+      val <- as.vector(val, mode)
+    }
+    if (mode != "any" && !identical(typeof(val), mode)) {
+      label <- if (identical(source, "env")) {
+        env_name
+      } else {
+        paste0("--", to_kebab_case(name))
+      }
+      stop(
+        sprintf(
+          "Invalid value for %s: expected %s, received %s.",
+          label,
+          spec$val_type,
+          encodeString(received_val, quote = '"')
+        ),
+        call. = FALSE
+      )
+    }
+  }
+
+  val
+}
